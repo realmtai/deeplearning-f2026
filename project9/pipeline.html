@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pipeline: Training and Evaluation</title>
+<style>
+  :root {
+    --ink: #16202b;
+    --muted: #5b6b7b;
+    --line: #16202b;
+    --card-border: #d5dde5;
+    --card-bg: #ffffff;
+    --train: #1f6feb;
+    --train-bg: #eaf2ff;
+    --eval: #0f8a6d;
+    --eval-bg: #e6f6f1;
+    --chip-border: #c3cdd7;
+    --page: #f4f7fa;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100%; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: var(--ink);
+    background: var(--page);
+    font-size: 14px;
+    line-height: 1.35;
+  }
+
+  /* ---------- header ---------- */
+  .topbar {
+    padding: 14px 18px 12px;
+    background: var(--ink);
+    color: #fff;
+  }
+  .topbar h1 { margin: 0 0 4px; font-size: 19px; font-weight: 650; }
+  .topbar p  { margin: 0; font-size: 13px; color: #b9c6d2; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  /* ---------- diagram (full width, no margins) ---------- */
+  .diagram { width: 100%; padding: 0 6px; }
+
+  .cols {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    width: 100%;
+  }
+
+  /* descriptions above the timeline */
+  .desc {
+    padding: 14px 10px 6px;
+    text-align: center;
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--ink);
+  }
+
+  /* timeline axis */
+  .axis { position: relative; height: 34px; }
+  .axis .shaft {
+    position: absolute; left: 0; right: 26px; top: 16px;
+    border-top: 3px solid var(--line);
+  }
+  .axis .head {
+    position: absolute; right: 8px; top: 9px;
+    width: 0; height: 0;
+    border-top: 8px solid transparent;
+    border-bottom: 8px solid transparent;
+    border-left: 16px solid var(--line);
+  }
+  .axis .label {
+    position: absolute; right: 30px; top: -10px;
+    font-size: 13px; font-weight: 650;
+  }
+
+  /* stems + diamonds */
+  .events { padding-bottom: 8px; }
+  .event { display: flex; flex-direction: column; align-items: center; }
+  .stem { width: 2px; height: 22px; background: var(--line); }
+  .diamond {
+    width: 132px; height: 132px;
+    transform: rotate(45deg);
+    border: 2px solid var(--line);
+    border-radius: 10px;
+    background: var(--card-bg);
+    margin: 16px 0 26px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .diamond.train { border-color: var(--train); background: var(--train-bg); }
+  .diamond.eval  { border-color: var(--eval);  background: var(--eval-bg); }
+  .diamond > span {
+    transform: rotate(-45deg);
+    text-align: center;
+    font-size: 12.5px;
+    font-weight: 650;
+    padding: 0 18px;
+  }
+  .diamond > span small { display: block; font-weight: 500; color: var(--muted); font-size: 11px; margin-top: 3px; }
+
+  /* down arrows: event to container */
+  .cols.conn { display: grid; }
+  .conn { display: flex; flex-direction: column; align-items: center; }
+  .conn .wire { width: 2px; height: 26px; background: var(--line); }
+  .conn .tip {
+    width: 0; height: 0;
+    border-left: 7px solid transparent;
+    border-right: 7px solid transparent;
+    border-top: 11px solid var(--line);
+  }
+
+  /* ---------- big container holding details + files ---------- */
+  .container {
+    margin: 0 4px 20px;
+    border: 2px solid var(--line);
+    border-radius: 22px;
+    background: var(--card-bg);
+    padding: 18px 12px 22px;
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 14px;
+    align-content: start;
+  }
+  .cell { display: flex; flex-direction: column; gap: 10px; padding: 0 6px; }
+
+  .card {
+    border: 1px solid var(--card-border);
+    border-radius: 12px;
+    padding: 10px 12px;
+    background: #fbfdfe;
+  }
+  .card h3 {
+    margin: 0 0 6px; font-size: 13px; font-weight: 650;
+  }
+  .card.train h3 { color: var(--train); }
+  .card.eval  h3 { color: var(--eval); }
+  .card ul { margin: 0; padding-left: 16px; }
+  .card li { margin-bottom: 4px; font-size: 12.5px; }
+  .card li:last-child { margin-bottom: 0; }
+
+  /* file/dir chips inside the container */
+  .files { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+  .file {
+    border: 2px solid var(--chip-border);
+    border-radius: 10px;
+    padding: 7px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    background: #fff;
+    word-break: break-all;
+  }
+  .file b { font-weight: 650; }
+  .file .kind {
+    display: block; margin-bottom: 2px;
+    font-family: -apple-system, "Segoe UI", sans-serif;
+    font-size: 10px; font-weight: 650; letter-spacing: .04em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .file.in  { border-style: solid;  border-color: #9aa9b7; }
+  .file.out { border-color: var(--eval); }
+  .file.out.train { border-color: var(--train); }
+
+  .flow {
+    font-size: 11.5px; color: var(--muted);
+    display: flex; align-items: center; gap: 6px;
+  }
+  .flow .arrow { font-weight: 700; color: var(--ink); }
+
+  /* legend */
+  .legend {
+    display: flex; gap: 22px; padding: 0 22px 14px;
+    font-size: 12px; color: var(--muted);
+  }
+  .legend .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; border: 1.5px solid; }
+  .legend .sw.t { background: var(--train-bg); border-color: var(--train); }
+  .legend .sw.e { background: var(--eval-bg);  border-color: var(--eval); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <h1>Qwen2.5-VL-3B LoRA pipeline: SFT training then RadEval scoring</h1>
+  <p>trainer.sh &rarr; sft.py &rarr; adoptors/20261206-221807 &rarr; runner.sh &rarr; run_radeval.py &rarr; radeval.csv</p>
+</header>
+
+<div class="legend">
+  <span><span class="sw t"></span>Training phase (sft.py)</span>
+  <span><span class="sw e"></span>Evaluation phase (run_radeval.py)</span>
+  <span>&#9660; script writes artifact &nbsp;&nbsp; &#9650; artifact feeds back into a later step</span>
+</div>
+
+<main class="diagram">
+
+  <!-- event descriptions above the timeline -->
+  <div class="cols descs">
+    <div class="desc">1. Load and prepare the dataset</div>
+    <div class="desc">2. Configure model and LoRA</div>
+    <div class="desc">3. Train and save the adapter</div>
+    <div class="desc">4. Merge adapter and generate answers</div>
+    <div class="desc">5. Score predictions with RadEval</div>
+  </div>
+
+  <!-- timeline -->
+  <div class="axis">
+    <div class="shaft"></div>
+    <div class="head"></div>
+    <div class="label">time</div>
+  </div>
+
+  <!-- diamonds -->
+  <div class="cols events">
+    <div class="event">
+      <div class="stem"></div>
+      <div class="diamond train"><span>Event 1: sft.py<small>via trainer.sh</small></span></div>
+    </div>
+    <div class="event">
+      <div class="stem"></div>
+      <div class="diamond train"><span>Event 2: sft.py</span></div>
+    </div>
+    <div class="event">
+      <div class="stem"></div>
+      <div class="diamond train"><span>Event 3: sft.py<small>logged by trainer.sh</small></span></div>
+    </div>
+    <div class="event">
+      <div class="stem"></div>
+      <div class="diamond eval"><span>Event 4: run_radeval.py<small>via runner.sh</small></span></div>
+    </div>
+    <div class="event">
+      <div class="stem"></div>
+      <div class="diamond eval"><span>Event 5: run_radeval.py</span></div>
+    </div>
+  </div>
+
+  <!-- arrows down into the container -->
+  <div class="cols conn">
+    <div class="conn"><div class="wire"></div><div class="tip"></div></div>
+    <div class="conn"><div class="wire"></div><div class="tip"></div></div>
+    <div class="conn"><div class="wire"></div><div class="tip"></div></div>
+    <div class="conn"><div class="wire"></div><div class="tip"></div></div>
+    <div class="conn"><div class="wire"></div><div class="tip"></div></div>
+  </div>
+
+  <!-- big rounded container: what each step does + files -->
+  <div class="container">
+
+    <!-- Event 1 -->
+    <div class="cell">
+      <div class="card train">
+        <h3>Dataset preparation</h3>
+        <ul>
+          <li>Load ReXGradient-160K train split: 140,000 rows</li>
+          <li>Drop rows with missing Findings</li>
+          <li>Build a synthetic case story per row from PatientSex, PatientAge, StudyDescription, Indication, Impression (10 templates picked by row id)</li>
+          <li>Question = story, Response = Findings</li>
+          <li>Keep data_percent 30: 42,000 rows, tokenize and truncate to 4,096 tokens</li>
+        </ul>
+      </div>
+      <div class="files">
+        <div class="file in"><span class="kind">input</span><b>HF datasets: rajpurkarlab/ReXGradient-160K</b> (metadata, train)</div>
+      </div>
+    </div>
+
+    <!-- Event 2 -->
+    <div class="cell">
+      <div class="card train">
+        <h3>Model and LoRA setup</h3>
+        <ul>
+          <li>Load Qwen2.5-VL-3B-Instruct and processor</li>
+          <li>Add 2 special tokens: &lt;|start_think|&gt;, &lt;|stop_think|&gt; (embeddings trainable)</li>
+          <li>LoRA r=64, alpha=128 on language-model q/k/v/o/gate/up/down layers (119.7M trainable, 3.09%)</li>
+          <li>LoRA-FA optimizer, cosine LR 1e-4, warmup 100 steps</li>
+          <li>Batch 1, grad accumulation 4, 1 epoch: 10,500 steps</li>
+        </ul>
+      </div>
+      <div class="files">
+        <div class="file in"><span class="kind">input</span><b>HF models: Qwen/Qwen2.5-VL-3B-Instruct</b></div>
+      </div>
+    </div>
+
+    <!-- Event 3 -->
+    <div class="cell">
+      <div class="card train">
+        <h3>Training and save</h3>
+        <ul>
+          <li>SFTTrainer runs 10,500 steps, sdpa attention, save every 100 steps (keep last 3)</li>
+          <li>trainer.sh tees all output to last_run.out.txt</li>
+          <li>Writes adapter, tokenizer/processor and info.txt into a date-stamped folder</li>
+        </ul>
+      </div>
+      <div class="files">
+        <div class="file out train"><span class="kind">output</span><b>adoptors/20261206-221807/</b>: adapter_model.safetensors, adapter_config.json, tokenizer/processor, info.txt, checkpoint-10300/10400/10500</div>
+        <div class="file out train"><span class="kind">output</span><b>last_run.out.txt</b>: full training log</div>
+      </div>
+    </div>
+
+    <!-- Event 4 -->
+    <div class="cell">
+      <div class="card eval">
+        <h3>Merge and generate</h3>
+        <ul>
+          <li>Read base model id from adapter_config.json, load base + LoRA, merge_and_unload</li>
+          <li>Load test split (10,000 rows), Findings filter, random draw of 100 samples</li>
+          <li>Build prompts with the exact training template (sft.build_story)</li>
+          <li>Generate Findings answers, max 1024 new tokens, strip think tags</li>
+        </ul>
+      </div>
+      <div class="files">
+        <div class="flow"><span class="arrow">&#9650;</span> uses the adapter written by Event 3</div>
+        <div class="file in"><span class="kind">input</span><b>adoptors/20261206-221807/adapter_model.safetensors</b></div>
+        <div class="file in"><span class="kind">input</span><b>rajpurkarlab/ReXGradient-160K</b> (test split)</div>
+      </div>
+    </div>
+
+    <!-- Event 5 -->
+    <div class="cell">
+      <div class="card eval">
+        <h3>RadEval scoring</h3>
+        <ul>
+          <li>Free the model, then score strictly one metric after another</li>
+          <li>SRR-BERT: weighted precision / recall / F1</li>
+          <li>RadGraph: simple / partial / complete entity and relation scores</li>
+          <li>Write one row per question plus a mean row; print a JSON summary to STDOUT</li>
+        </ul>
+      </div>
+      <div class="files">
+        <div class="file out"><span class="kind">output</span><b>adoptors/20261206-221807/radeval.csv</b>: 100 scored rows + mean</div>
+        <div class="file out"><span class="kind">output</span><b>radeval_run.out.txt</b>: eval log + JSON summary</div>
+      </div>
+    </div>
+
+  </div>
+</main>
+
+</body>
+</html>
