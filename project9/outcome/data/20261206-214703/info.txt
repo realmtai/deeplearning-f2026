@@ -1,0 +1,35 @@
+Training run: Qwen/Qwen2.5-VL-3B-Instruct LoRA SFT on medical-o1-reasoning-SFT
+Start time:   2026-12-06 21:47:03
+End time:     2026-12-06 21:59:06
+Duration:     0:12:03.715104
+
+Data
+  Dataset:          rajpurkarlab/ReXGradient-160K (metadata config, train split)
+  Question:         synthetic case story built from PatientSex, PatientAge,
+                    StudyDescription, Indication, Impression (10 templates,
+                    chosen deterministically per row by id)
+  Response:         Findings field
+  data_percent:     1% used for training (1400 rows out of 140000 total)
+  Test split:       none
+
+Training info
+  Epochs:                   {args.num_train_epochs}
+  Per-device train batch:   {args.per_device_train_batch_size}
+  Gradient accumulation:    {args.gradient_accumulation_steps}
+  Learning rate:            {args.learning_rate}
+  LR scheduler:             cosine (warmup_steps={args.warmup_steps})
+  Optimizer:                LoRA-FA
+  Max sequence length:      {args.max_length}
+  Attention implementation: {args.attn_implementation}
+  Save steps / limit:       {args.save_steps} / {args.save_total_limit}
+
+LoRA parameters
+  r:               {args.lora_r}
+  alpha:           {args.lora_alpha}
+  target_modules:  {LANGUAGE_MODEL_TARGETS}
+  trainable tokens: {special_tokens} on embed_tokens
+
+Outputs (this folder)
+  LoRA adapter:    adapter_model.safetensors (saved by peft_model.save_pretrained)
+  Processor:       tokenizer/processor files (owns the new special tokens)
+  Checkpoints:     checkpoint-* subfolders if save_steps triggered during training

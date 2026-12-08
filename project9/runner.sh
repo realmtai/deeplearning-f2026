@@ -31,7 +31,7 @@ DATASET_CONFIG="${DATASET_CONFIG:-metadata}"
 NUM_SAMPLES="${NUM_SAMPLES:-100}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-1024}"
 # Read as separate words: METRICS="bleu rouge radgraph" ./runner.sh
-read -r -a METRIC_ARRAY <<< "${METRICS:-srrbert radgraph}"
+read -r -a METRIC_ARRAY <<< "${METRICS:-bertscore rouge f1chexbert}"
 
 python run_radeval.py \
     "$ADAPTER_DIR" \

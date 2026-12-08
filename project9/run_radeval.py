@@ -4,7 +4,7 @@
 Usage:
     python run_radeval.py adoptors/20261206-221807
     python run_radeval.py <adapter_dir> --dataset rajpurkarlab/ReXGradient-160K \
-        --dataset_config metadata --num_samples 100 --metrics srrbert radgraph
+        --dataset_config metadata --num_samples 100 --metrics bertscore rouge f1chexbert
 
 What it does, in order:
 
@@ -28,7 +28,9 @@ What it does, in order:
    the next metric start. Nothing is interleaved or run in parallel.
 6. Writes ``radeval.csv`` next to the adapter folder: one row per sampled
    question with the dataset answer (reference), the model answer (prediction)
-   and the per-metric scores of that pair, plus a final ``mean`` row with the
+   and the per-metric scores of that pair (``bertscore``, ``rouge1``,
+   ``rouge2``, ``rougeL``, ``f1chexbert_sample_acc_5``,
+   ``f1chexbert_sample_acc_all``), plus a final ``mean`` row with the
    average of every metric column. The aggregate scores are also printed to
    STDOUT as JSON (diagnostics go to STDERR).
 """
@@ -52,19 +54,32 @@ from radeval import RadEval
 # script so the test questions are built the same way as the training ones.
 from sft import _is_missing, build_story
 
-# Workaround for radeval 2.2.1: its vendored RadGraph code still uses
+# Workaround for radeval 2.2.1: the vendored RadGraph code still uses
 # absolute imports of the old top-level name "RadEval" (e.g.
 # `from RadEval.metrics.radgraph._vendor.allennlp.data import ...`), but the
 # installed distribution only registers the lowercase `radeval` package.
 # Alias the old name to the installed package so those imports resolve
-# without modifying the installed package. Must run before RadEval(...)
-# constructs the radgraph metric (its imports are lazy, inside __init__).
+# without modifying the installed package. The default metrics (bertscore,
+# rouge, f1chexbert) do not need this, but it stays so `--metrics radgraph`
+# keeps working. Must run before RadEval(...) constructs such a metric
+# (its imports are lazy, inside __init__).
 sys.modules.setdefault("RadEval", sys.modules["radeval"])
 
 DEFAULT_DATASET = "rajpurkarlab/ReXGradient-160K"
 DEFAULT_DATASET_CONFIG = "metadata"
-DEFAULT_METRICS = ["srrbert", "radgraph"]
+DEFAULT_METRICS = ["bertscore", "rouge", "f1chexbert"]
 DEFAULT_NUM_SAMPLES = 100
+# Per-sample CSV column names each default metric produces with per_sample=True,
+# kept here so the column order in radeval.csv is stable and known:
+#   bertscore            one F1-style semantic similarity score per pair
+#   rouge                rouge1/rouge2/rougeL F-measures per pair
+#   f1chexbert           per-pair CheXbert label accuracy for the 5-label and
+#                        the all-label (14-label) setups
+METRIC_COLUMN_KEYS = {
+    "bertscore": ["bertscore"],
+    "rouge": ["rouge1", "rouge2", "rougeL"],
+    "f1chexbert": ["f1chexbert_sample_acc_5", "f1chexbert_sample_acc_all"],
+}
 # Findings reports are long; leave room for the full report.
 DEFAULT_MAX_NEW_TOKENS = 1024
 # The adapter was trained on "<|start_think|>...<|stop_think|>answer"
@@ -210,13 +225,22 @@ def score_metrics(refs, hyps, metrics, quiet):
 
 def metric_columns(metric_scores, count):
     """Flatten {metric: {key: values}} into an ordered list of
-    (column_name, per_sample_values_or_None, scalar_or_None) triples."""
+    (column_name, per_sample_values_or_None, scalar_or_None) triples.
+
+    Metrics keep the order they were requested in (score_metrics preserves it)
+    and each metric's keys are ordered by METRIC_COLUMN_KEYS when the metric is
+    known, with any extra keys appended after them.
+    """
     used = {}
     columns = []
     for metric_name, scores in metric_scores.items():
-        for key, values in scores.items():
+        keys = list(scores)
+        known = METRIC_COLUMN_KEYS.get(metric_name, [])
+        keys = [k for k in known if k in scores] + [k for k in keys if k not in known]
+        for key in keys:
+            values = scores[key]
             name = key
-            # RadEval keys are already metric prefixed; only disambiguate real clashes
+            # Most metric keys are unique across metrics; only disambiguate real clashes
             if name in used and used[name] != metric_name:
                 name = f"{metric_name}.{key}"
             used[name] = metric_name

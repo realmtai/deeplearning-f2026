@@ -178,24 +178,17 @@ def build_story(example):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model_name", type=str, default="Qwen/Qwen2.5-VL-3B-Instruct")
-    parser.add_argument("--lora_r", type=int, default=64)
+    parser.add_argument("--lora_r", type=int, default=32) # 16-32, 64 is too big
     parser.add_argument("--lora_alpha", type=int, default=128)
-    parser.add_argument("--learning_rate", type=float, default=1e-4)
-    # medical-o1 completions are long (CoT plus answer); keep enough context so
-    # truncation does not cut off the Response at the end of the completion.
-    parser.add_argument("--max_length", type=int, default=4096)
+    parser.add_argument("--learning_rate", type=float, default=4e-4)
+    parser.add_argument("--max_length", type=int, default=512)
     parser.add_argument("--num_train_epochs", type=float, default=1.0)
     parser.add_argument("--per_device_train_batch_size", type=int, default=1)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=4)
-    parser.add_argument("--warmup_steps", type=int, default=100)
+    parser.add_argument("--warmup_steps", type=float, default=0.03)
     parser.add_argument("--save_steps", type=int, default=100)
     parser.add_argument("--save_total_limit", type=int, default=3)
     parser.add_argument("--attn_implementation", type=str, default="sdpa")
-    # Percentage of the dataset to use for training, as a free continuous
-    # value anywhere from 1% to 100% (e.g. 0.5, 12.5, 33.3). Values outside
-    # [1, 100] are clamped to that range (e.g. 0 -> 1 and 150 -> 100).
-    # total * data_percent rows are selected (shuffled with a fixed seed)
-    # for training; the rest is discarded. There is no test/eval split.
     parser.add_argument("--data_percent", type=float, default=100.0)
     return parser.parse_args()
 
@@ -227,10 +220,7 @@ def main():
         findings = str(example["Findings"]).strip()
         # No chain-of-thought field exists in this dataset, so the think block
         # holds a short instruction and the Findings report is the Response.
-        completion_text = (
-            "<|start_think|>Review the patient case and report the "
-            f"detailed imaging findings.<|stop_think|>{findings}"
-        )
+        completion_text = findings
         return {
             "prompt": [{"role": "user", "content": story}],
             "completion": [{"role": "assistant", "content": completion_text}],
