@@ -3,8 +3,36 @@
 
 Usage:
     python run_radeval.py adoptors/20261206-221807
-    python run_radeval.py <adapter_dir> --dataset rajpurkarlab/ReXGradient-160K \
-        --dataset_config metadata --num_samples 100 --metrics bertscore rouge f1chexbert
+    python run_radeval.py adoptors
+    python run_radeval.py <adapter_dir> --dataset rajpurkarlab/ReXGradient-160K\
+        --dataset_config metadata --num_samples 100
+
+The RadEval metrics are fixed to DEFAULT_METRICS (green, rouge and
+f1chexbert) in this file; there is no CLI flag to change them.
+
+The radeval monkey-patches live in patch.py, ported from
+basics/super_simple.py: GREEN runs on Apple Silicon MPS in float16 instead of
+CPU in float32, because the radeval library only knows how to select cuda or
+cpu for its local GREEN model; GreenMetric._compute_raw forwards the
+on_progress callback radeval 2.2.1 accepts but never passes to the scorer,
+so the GREEN progress bar advances; F1CheXbert.__init__ redirects its
+hard-coded device="cuda" to MPS before the BERT backbone and its 14 heads
+are moved; and a count_nonzero wrapper covers the sklearn >= 1.8
+incompatibility that breaks f1chexbert scoring. patch.py applies everything
+at import time and is imported here only on macOS (sys.platform ==
+"darwin"), the platform where MPS replaces CUDA. Every patch must be in
+place before RadEval is constructed, because each metric loads its model
+inside its constructor.
+
+If the folder passed as adapter_dir is not an adapter itself but a folder full
+of adapters (for example ``adoptors/``), it is scanned instead: every direct
+subfolder holding an ``adapter_config.json`` is evaluated in name order. An
+adapter is skipped only when its ``radeval.csv`` already holds every metric
+column. When the CSV exists but some metric columns are missing, the CSV is
+processed first to work out which metrics were never performed; those metrics
+are then scored from the CSV's own reference and prediction columns (the base
+model is not reloaded and no new sample is drawn) and their columns are
+appended to the existing CSV. A single adapter folder follows the same rule.
 
 What it does, in order:
 
@@ -26,22 +54,33 @@ What it does, in order:
    metrics strictly one after another: each metric is scored on all
    (reference, prediction) pairs, its scorer is released, and only then does
    the next metric start. Nothing is interleaved or run in parallel.
-6. Writes ``radeval.csv`` next to the adapter folder: one row per sampled
+6. Writes ``radeval.csv`` inside the adapter folder: one row per sampled
    question with the dataset answer (reference), the model answer (prediction)
-   and the per-metric scores of that pair (``bertscore``, ``rouge1``,
-   ``rouge2``, ``rougeL``, ``f1chexbert_sample_acc_5``,
-   ``f1chexbert_sample_acc_all``), plus a final ``mean`` row with the
-   average of every metric column. The aggregate scores are also printed to
-   STDOUT as JSON (diagnostics go to STDERR).
+   and the per-metric scores of that pair (``green``, ``rouge1``, ``rouge2``,
+   ``rougeL``, ``f1chexbert_sample_acc_5``, ``f1chexbert_sample_acc_all``),
+   plus a final ``mean`` row with the average of every metric column. The
+   aggregate scores are also printed to STDOUT as JSON (diagnostics go to
+   STDERR).
+
+When the adapter folder already holds ``radeval.csv``, the CSV is processed
+first: the header is compared against the columns each default metric writes
+and any metric whose columns are absent is scored from the file's own
+reference and prediction columns, then appended to the CSV in place. Only
+when every metric column is already present is the adapter skipped entirely.
 """
 
 import argparse
 import csv
 import gc
 import json
+import os
 import re
 import sys
 from pathlib import Path
+
+# Let unsupported MPS ops fall back to CPU instead of raising. Must be set
+# before torch is imported.
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import torch
 from datasets import load_dataset
@@ -59,24 +98,35 @@ from sft import _is_missing, build_story
 # `from RadEval.metrics.radgraph._vendor.allennlp.data import ...`), but the
 # installed distribution only registers the lowercase `radeval` package.
 # Alias the old name to the installed package so those imports resolve
-# without modifying the installed package. The default metrics (bertscore,
-# rouge, f1chexbert) do not need this, but it stays so `--metrics radgraph`
-# keeps working. Must run before RadEval(...) constructs such a metric
-# (its imports are lazy, inside __init__).
+# without modifying the installed package. The default metrics do not need
+# this, but it stays so any metric added to DEFAULT_METRICS keeps working.
+# Must run before RadEval(...) constructs such a metric (its imports are
+# lazy, inside __init__).
 sys.modules.setdefault("RadEval", sys.modules["radeval"])
+
+# The radeval monkey-patches (GREEN on MPS in float16, the GreenMetric
+# progress callback fix, the F1CheXbert device redirect and the sklearn
+# count_nonzero compatibility wrapper) live in patch.py and apply themselves
+# at import time. They only matter on macOS, where MPS replaces CUDA, so the
+# module is imported only on that platform. The import must happen before any
+# RadEval instance is constructed, because each metric loads its model inside
+# its constructor.
+if sys.platform == "darwin":
+    import patch  # noqa: F401 - importing patch.py applies the patches
 
 DEFAULT_DATASET = "rajpurkarlab/ReXGradient-160K"
 DEFAULT_DATASET_CONFIG = "metadata"
-DEFAULT_METRICS = ["bertscore", "rouge", "f1chexbert"]
+DEFAULT_METRICS = ["green", "rouge", "f1chexbert"]
 DEFAULT_NUM_SAMPLES = 100
 # Per-sample CSV column names each default metric produces with per_sample=True,
 # kept here so the column order in radeval.csv is stable and known:
-#   bertscore            one F1-style semantic similarity score per pair
-#   rouge                rouge1/rouge2/rougeL F-measures per pair
-#   f1chexbert           per-pair CheXbert label accuracy for the 5-label and
-#                        the all-label (14-label) setups
+#   green                one grounded evaluation score per pair
+#   rouge                rouge1, rouge2 and rougeL f-measures per pair
+#   f1chexbert           per-pair sample accuracy over the top-5 and all
+#                        CheXpert conditions (the metric's per_sample override
+#                        returns these keys instead of the aggregate f1 keys)
 METRIC_COLUMN_KEYS = {
-    "bertscore": ["bertscore"],
+    "green": ["green"],
     "rouge": ["rouge1", "rouge2", "rougeL"],
     "f1chexbert": ["f1chexbert_sample_acc_5", "f1chexbert_sample_acc_all"],
 }
@@ -97,7 +147,10 @@ def parse_args():
     )
     parser.add_argument(
         "adapter_dir",
-        help="folder with adapter_config.json and adapter_model.safetensors",
+        help="adapter folder (adapter_config.json inside) or a folder to scan "
+        "for adapters such as adoptors/; adapters whose output CSV already "
+        "holds every metric are skipped, and adapters with a partial CSV get "
+        "only the missing metrics scored and appended",
     )
     parser.add_argument("--dataset", default=DEFAULT_DATASET, help="Hugging Face dataset id")
     parser.add_argument(
@@ -114,18 +167,12 @@ def parse_args():
     )
     parser.add_argument("--max_new_tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
     parser.add_argument(
-        "--metrics", nargs="+", default=DEFAULT_METRICS, help="RadEval metrics, run in this order"
-    )
-    parser.add_argument(
         "--base_model",
         default=None,
         help="base model to use (default: base_model_name_or_path from adapter_config.json)",
     )
     parser.add_argument(
-        "--output_name", default="radeval.csv", help="CSV file name written one level above the adapter folder"
-    )
-    parser.add_argument(
-        "--quiet", action="store_true", help="hide the RadEval progress bars"
+        "--output_name", default="radeval.csv", help="CSV file name written inside the adapter folder"
     )
     return parser.parse_args()
 
@@ -200,7 +247,7 @@ def generate_answers(model, processor, questions, max_new_tokens):
     return answers
 
 
-def score_metrics(refs, hyps, metrics, quiet):
+def score_metrics(refs, hyps, metrics):
     """Score the metric list strictly one metric at a time.
 
     Each metric gets its own evaluator, is scored over every (reference,
@@ -213,7 +260,7 @@ def score_metrics(refs, hyps, metrics, quiet):
         log(f"metric {name}: start")
         evaluator = None
         try:
-            evaluator = RadEval(metrics=[name], per_sample=True, show_progress=not quiet)
+            evaluator = RadEval(metrics=[name], per_sample=True, show_progress=True)
             results[name] = evaluator(refs=refs, hyps=hyps)
             log(f"metric {name}: done")
         except Exception as exc:  # noqa: BLE001 - keep the other metrics
@@ -296,9 +343,175 @@ def write_csv(path, questions, refs, answers, metric_scores):
     }
 
 
-def main():
-    args = parse_args()
-    adapter_dir = Path(args.adapter_dir).expanduser().resolve()
+def read_csv_rows(path):
+    """Read a CSV file into a list of rows (empty list when the file has none)."""
+    with open(path, newline="", encoding="utf-8") as handle:
+        return list(csv.reader(handle))
+
+
+def csv_state(path):
+    """Report which DEFAULT_METRICS metrics ``path`` already holds.
+
+    Returns None when the file does not exist. Otherwise returns
+    ``(header, data_rows, mean_row, missing)``: ``header`` is the first row,
+    ``data_rows`` the per-sample rows, ``mean_row`` the trailing "mean" row
+    (or None) and ``missing`` the DEFAULT_METRICS entries whose expected
+    columns are not all present in the header.
+    """
+    if not path.is_file():
+        return None
+    rows = read_csv_rows(path)
+    if not rows:
+        return [], [], None, list(DEFAULT_METRICS)
+    header, *body = rows
+    mean_row = body[-1] if body and body[-1] and body[-1][0] == "mean" else None
+    data_rows = body[:-1] if mean_row is not None else body
+    missing = [
+        metric
+        for metric in DEFAULT_METRICS
+        if not all(key in header for key in METRIC_COLUMN_KEYS.get(metric, [metric]))
+    ]
+    return header, data_rows, mean_row, missing
+
+
+def merge_metric_columns(path, metric_scores):
+    """Append the columns of ``metric_scores`` to the CSV at ``path`` in place.
+
+    Existing rows and columns are kept untouched. A new column whose name is
+    not in the header is appended after the last existing column; one whose
+    name already exists (a partially written metric being re-run) overwrites
+    that column. The trailing mean row keeps the stored averages of the
+    untouched columns and is updated or extended for the new ones; when the
+    file has no mean row at all, every column's average is recomputed from
+    its cells. Returns the final per-column averages as a dict.
+    """
+    header, data_rows, mean_row, _missing = csv_state(path)
+    count = len(data_rows)
+    columns = metric_columns(metric_scores, count)
+
+    positions = {name: index for index, name in enumerate(header)}
+    appended = []
+    for name, _, _ in columns:
+        if name not in positions:
+            positions[name] = len(header) + len(appended)
+            appended.append(name)
+    final_width = max([len(header) + len(appended)] + [len(row) for row in data_rows])
+
+    values = {}  # column name -> formatted string per data row
+    means = {}  # column name -> float or None
+    for name, per_sample, scalar in columns:
+        if per_sample is not None:
+            numbers = [float(v) for v in per_sample if isinstance(v, (int, float))]
+            means[name] = sum(numbers) / len(numbers) if numbers else None
+            values[name] = [
+                format_value(per_sample[index]) if index < len(per_sample) else ""
+                for index in range(count)
+            ]
+        else:
+            means[name] = float(scalar) if isinstance(scalar, (int, float)) else None
+            values[name] = [format_value(scalar)] * count
+
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(list(header) + appended)
+        for index, row in enumerate(data_rows):
+            row = list(row) + [""] * (final_width - len(row))
+            for name, _, _ in columns:
+                row[positions[name]] = values[name][index]
+            writer.writerow(row)
+        if mean_row is not None:
+            mean_row = list(mean_row) + [""] * (final_width - len(mean_row))
+            for name, _, _ in columns:
+                if means.get(name) is not None:
+                    mean_row[positions[name]] = format_value(means[name])
+            writer.writerow(mean_row)
+        else:
+            mean_row = ["mean", "", "", ""] + [""] * max(0, final_width - 4)
+            for position in range(4, final_width):
+                numbers = []
+                for row in data_rows:
+                    try:
+                        numbers.append(float(row[position]))
+                    except (ValueError, IndexError):
+                        pass
+                if numbers:
+                    mean_row[position] = format_value(sum(numbers) / len(numbers))
+            writer.writerow(mean_row)
+    return means
+
+
+def complete_adapter(adapter_dir, csv_path):
+    """Score only the metrics missing from an existing radeval.csv.
+
+    The CSV is processed first to find which DEFAULT_METRICS metrics were
+    never performed (their columns are absent from the header). The reference
+    and prediction answers are read from the CSV itself, so the base model is
+    not reloaded and no new sample is drawn; the missing metric columns are
+    merged into the existing file. Returns the same summary shape as
+    evaluate_adapter, with mode "skipped" when nothing is missing.
+    """
+    header, data_rows, _mean_row, missing = csv_state(csv_path)
+    log(f"adapter   : {adapter_dir}")
+    log(f"csv       : {csv_path} ({len(data_rows)} rows)")
+    log(f"missing   : {', '.join(missing) if missing else 'none'}")
+    if not missing:
+        return {
+            "adapter": str(adapter_dir),
+            "mode": "skipped",
+            "reason": "all metrics already present",
+            "csv": str(csv_path),
+        }
+    if "reference" not in header or "prediction" not in header:
+        log(f"warning   : {csv_path} lacks reference/prediction columns; cannot rescore")
+        return {
+            "adapter": str(adapter_dir),
+            "mode": "skipped",
+            "reason": "csv lacks reference/prediction columns",
+            "csv": str(csv_path),
+        }
+    ref_index = header.index("reference")
+    hyp_index = header.index("prediction")
+    refs = [row[ref_index] if ref_index < len(row) else "" for row in data_rows]
+    hyps = [row[hyp_index] if hyp_index < len(row) else "" for row in data_rows]
+
+    metric_scores = score_metrics(refs, hyps, missing)
+    if not metric_scores:
+        raise SystemExit("no missing metric produced a result; nothing written")
+    means = merge_metric_columns(csv_path, metric_scores)
+    log(f"completed : merged {', '.join(metric_scores)} into {csv_path}")
+    return {
+        "adapter": str(adapter_dir),
+        "mode": "completed",
+        "rows": len(data_rows),
+        "csv": str(csv_path),
+        "metrics_added": list(metric_scores),
+        "metrics": {name: value for name, value in means.items() if value is not None},
+    }
+
+
+def find_adapter_dirs(root):
+    """Direct subfolders of ``root`` that hold an adapter, sorted by name."""
+    return sorted(
+        (
+            path
+            for path in root.iterdir()
+            if path.is_dir() and (path / "adapter_config.json").is_file()
+        ),
+        key=lambda path: path.name,
+    )
+
+
+def evaluate_adapter(args, adapter_dir):
+    """Score one adapter folder end to end, write its CSV and return the summary.
+
+    When the output CSV already exists, only the metrics missing from it are
+    scored and appended (see complete_adapter) instead of running the whole
+    pipeline again.
+    """
+    csv_path = adapter_dir / args.output_name
+    if csv_path.is_file():
+        return complete_adapter(adapter_dir, csv_path)
+
     adapter_config = adapter_dir / "adapter_config.json"
     if not adapter_config.is_file():
         raise SystemExit(f"no adapter_config.json in {adapter_dir}")
@@ -327,14 +540,72 @@ def main():
     log("model released before scoring")
 
     # refs = dataset answer, hyps = merged model answer, both for the same question
-    metric_scores = score_metrics(refs, answers, args.metrics, args.quiet)
+    metric_scores = score_metrics(refs, answers, DEFAULT_METRICS)
     if not metric_scores:
         raise SystemExit("no metric produced a result; nothing written")
 
     out_path = adapter_dir / args.output_name
     summary = write_csv(out_path, questions, refs, answers, metric_scores)
+    summary = {"adapter": str(adapter_dir), **summary}
     log(f"wrote {summary['rows']} scored rows to {out_path}")
-    print(json.dumps(summary, indent=4))
+    return summary
+
+
+def run_scan(args, root):
+    """Evaluate every adapter under ``root`` that is not fully scored yet.
+
+    Adapters are visited in name order (the timestamp folders sort
+    lexicographically, so oldest first). Each folder's CSV is checked for the
+    metric columns it holds: folders whose CSV already has every metric are
+    logged and skipped, while folders with a partial CSV have only their
+    missing metrics scored and appended (folders without a CSV get a full
+    run).
+    """
+    adapters = find_adapter_dirs(root)
+    if not adapters:
+        raise SystemExit(f"no adapter folders (subfolders with adapter_config.json) under {root}")
+    todo, skipped = [], []
+    for adapter in adapters:
+        state = csv_state(adapter / args.output_name)
+        if state is not None and not state[3]:
+            log(f"skip      : {adapter.name} ({args.output_name} already holds every metric)")
+            skipped.append(adapter.name)
+        else:
+            todo.append(adapter)
+    log(
+        f"scan      : {len(adapters)} adapter(s) under {root}, "
+        f"{len(todo)} to evaluate, {len(skipped)} skipped"
+    )
+    summaries = []
+    for index, adapter in enumerate(todo, start=1):
+        log(f"=== adapter {index}/{len(todo)}: {adapter.name} ===")
+        summaries.append(evaluate_adapter(args, adapter))
+    print(json.dumps({"scanned": len(adapters), "skipped": skipped, "scored": summaries}, indent=4))
+
+
+def main():
+    args = parse_args()
+    target = Path(args.adapter_dir).expanduser().resolve()
+    if (target / "adapter_config.json").is_file():
+        # Single-adapter mode: check the CSV first. Skip only when every
+        # metric is already present; a partial CSV gets its missing metrics
+        # completed and a missing CSV gets a full run.
+        state = csv_state(target / args.output_name)
+        if state is not None and not state[3]:
+            log(f"skip      : {target} ({args.output_name} already holds every metric)")
+            print(
+                json.dumps(
+                    {"adapter": str(target), "skipped": True, "csv": str(target / args.output_name)},
+                    indent=4,
+                )
+            )
+            return
+        print(json.dumps(evaluate_adapter(args, target), indent=4))
+    elif target.is_dir():
+        # Scan mode: the argument is a folder of adapters such as adoptors/.
+        run_scan(args, target)
+    else:
+        raise SystemExit(f"{target} is neither an adapter folder nor a directory to scan")
 
 
 if __name__ == "__main__":
